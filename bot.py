@@ -14,29 +14,35 @@ TIMEFRAMES = ["15m", "1H"]
 MIN_VOLUME = 500000
 MAX_PAIRS = 400
 
+session = requests.Session()
+
 def get(url, params=None):
-    r = requests.get(url, params=params, timeout=20)
+    r = session.get(url, params=params, timeout=25)
     r.raise_for_status()
     data = r.json()
     if data.get("code") != "0":
         raise RuntimeError(str(data))
     return data["data"]
 
-def telegram(message):
+def send_telegram(message):
     if not TOKEN or not CHAT_ID:
-        raise RuntimeError("Telegram bilgileri eksik")
-    r = requests.post(
+        raise RuntimeError("Telegram token veya chat ID eksik")
+
+    r = session.post(
         f"https://api.telegram.org/bot{TOKEN}/sendMessage",
         data={"chat_id": CHAT_ID, "text": message},
-        timeout=20
+        timeout=25
     )
     r.raise_for_status()
+    result = r.json()
+    if not result.get("ok"):
+        raise RuntimeError(str(result))
 
 def load_state():
     try:
         with open(STATE_FILE, "r") as f:
             return json.load(f)
-    except Exception:
+    except (FileNotFoundError, json.JSONDecodeError):
         return {}
 
 def save_state(state):
@@ -44,7 +50,7 @@ def save_state(state):
         json.dump(state, f)
 
 def candle_type(c):
-    o, h, l, close = c[:4]
+    o, h, l, close = c["o"], c["h"], c["l"], c["c"]
     size = h - l
 
     if size <= 0:
@@ -68,29 +74,7 @@ def candle_type(c):
 
     return None
 
-def trend_before(candles, direction):
-    previous = candles[-5:-2]
-
-    if len(previous) != 3:
-        return False
-
-    closes = [c[3] for c in previous]
-
-    if direction == "DOWN":
-        return (
-            closes[0] > closes[1] > closes[2]
-            and sum(c[3] < c[0] for c in previous) >= 2
-        )
-
-    if direction == "UP":
-        return (
-            closes[0] < closes[1] < closes[2]
-            and sum(c[3] > c[0] for c in previous) >= 2
-        )
-
-    return False
-
-def scan_pair(symbol, timeframe):
+def get_closed_candles(symbol, timeframe):
     raw = get(
         f"{OKX}/api/v5/market/candles",
         {
@@ -100,65 +84,95 @@ def scan_pair(symbol, timeframe):
         }
     )
 
-    # Yalnızca OKX tarafından kapanmış olarak işaretlenen mumlar.
-    closed = []
+    candles = []
 
     for x in reversed(raw):
         if len(x) < 9 or x[8] != "1":
             continue
 
-        closed.append([
-            float(x[1]),
-            float(x[2]),
-            float(x[3]),
-            float(x[4]),
-            int(x[0])
-        ])
+        candles.append({
+            "time": int(x[0]),
+            "o": float(x[1]),
+            "h": float(x[2]),
+            "l": float(x[3]),
+            "c": float(x[4])
+        })
 
-    if len(closed) < 30:
+    return candles
+
+def trend_before(candles):
+    previous = candles[-5:-2]
+
+    if len(previous) != 3:
+        return None
+
+    closes = [c["c"] for c in previous]
+
+    falling = (
+        closes[0] > closes[1] > closes[2]
+        and sum(c["c"] < c["o"] for c in previous) >= 2
+    )
+
+    rising = (
+        closes[0] < closes[1] < closes[2]
+        and sum(c["c"] > c["o"] for c in previous) >= 2
+    )
+
+    if falling:
+        return "DOWN"
+
+    if rising:
+        return "UP"
+
+    return None
+
+def scan_pair(symbol, timeframe):
+    candles = get_closed_candles(symbol, timeframe)
+
+    if len(candles) < 30:
         return []
 
-    # Son kapanmış mum teyit, bir önceki mum doji adayı.
-    pattern = closed[-2]
-    confirm = closed[-1]
+    # Son kapanmış mum teyit, önceki mum doji adayı.
+    pattern = candles[-2]
+    confirm = candles[-1]
 
     kind = candle_type(pattern)
 
-    if not kind:
+    if kind is None:
+        return []
+
+    trend = trend_before(candles)
+
+    if trend is None:
         return []
 
     signals = []
 
-    # AL: Önce düşüş, sonra doji, ardından yukarı teyit.
+    # Düşüş sonrası Dragonfly veya Long-Legged doji ve yukarı teyit.
     if (
-        kind in ("Dragonfly", "Long-Legged")
-        and trend_before(closed, "DOWN")
-        and confirm[3] > confirm[0]
-        and confirm[3] > pattern[1]
+        trend == "DOWN"
+        and kind in ("Dragonfly", "Long-Legged")
+        and confirm["c"] > confirm["o"]
+        and confirm["c"] > pattern["h"]
     ):
-        signals.append((
-            f"{kind} AL",
-            "AL",
-            pattern[4]
-        ))
+        signals.append(("AL", kind, pattern["time"]))
 
-    # SAT: Önce yükseliş, sonra doji, ardından aşağı teyit.
-    if (
-        kind in ("Gravestone", "Long-Legged")
-        and trend_before(closed, "UP")
-        and confirm[3] < confirm[0]
-        and confirm[3] < pattern[2]
+    # Yükseliş sonrası Gravestone veya Long-Legged doji ve aşağı teyit.
+    elif (
+        trend == "UP"
+        and kind in ("Gravestone", "Long-Legged")
+        and confirm["c"] < confirm["o"]
+        and confirm["c"] < pattern["l"]
     ):
-        signals.append((
-            f"{kind} SAT",
-            "SAT",
-            pattern[4]
-        ))
+        signals.append(("SAT", kind, pattern["time"]))
 
     return signals
 
 def main():
-    print("OKX Doji Botu başladı")
+    if not TOKEN or not CHAT_ID:
+        raise RuntimeError("Telegram bilgileri eksik")
+
+    print("OKX Doji taraması başladı")
 
     instruments = get(
         f"{OKX}/api/v5/public/instruments",
@@ -193,8 +207,8 @@ def main():
             if volume >= MIN_VOLUME:
                 volumes.append((symbol, volume))
 
-        except Exception:
-            pass
+        except (ValueError, TypeError):
+            continue
 
     volumes.sort(key=lambda x: x[1], reverse=True)
     pairs = [x[0] for x in volumes[:MAX_PAIRS]]
@@ -204,38 +218,43 @@ def main():
 
     state = load_state()
     sent = 0
+    errors = 0
 
     for number, symbol in enumerate(pairs, 1):
-
         for timeframe in TIMEFRAMES:
             try:
                 signals = scan_pair(symbol, timeframe)
 
-                for label, direction, candle_time in signals:
-
+                for direction, kind, candle_time in signals:
                     key = f"{symbol}|{timeframe}|{candle_time}|{direction}"
 
                     if key in state:
                         continue
 
+                    candle_date = datetime.fromtimestamp(
+                        candle_time / 1000,
+                        timezone.utc
+                    ).strftime("%Y-%m-%d %H:%M UTC")
+
                     message = (
-                        f"OKX DOJI SİNYAL\n"
+                        "OKX DOJI SİNYAL\n"
                         f"Parite: {symbol}\n"
-                        f"Sinyal: {label}\n"
+                        f"Doji: {kind}\n"
                         f"Yön: {direction}\n"
                         f"Grafik: {timeframe}\n"
-                        f"Doji zamanı: "
-                        f"{datetime.fromtimestamp(candle_time / 1000, timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}\n"
-                        f"Teyit: Kapanmış mum"
+                        f"Doji zamanı: {candle_date}\n"
+                        "Teyit: Kapanmış mum"
                     )
 
-                    telegram(message)
+                    send_telegram(message)
                     state[key] = int(time.time())
+                    save_state(state)
                     sent += 1
 
                 time.sleep(0.12)
 
             except Exception as e:
+                errors += 1
                 print(f"Hata {symbol} {timeframe}: {e}")
 
         if number % 25 == 0:
@@ -249,7 +268,7 @@ def main():
 
     save_state(state)
 
-    print(f"Tarama tamamlandı. Yeni sinyal: {sent}")
+    print(f"Tarama tamamlandı. Sinyal: {sent}. Hata: {errors}")
 
 if __name__ == "__main__":
     main()
