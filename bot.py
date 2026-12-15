@@ -3,7 +3,7 @@ import os
 import json
 import time
 import requests
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 OKX = "https://www.okx.com"
 TOKEN = os.getenv("TELEGRAM_TOKEN")
@@ -233,7 +233,7 @@ def main():
 
                     candle_date = datetime.fromtimestamp(
                         candle_time / 1000,
-                        timezone.utc
+                        timezone(timedelta(hours=3))
                     ).strftime("%Y-%m-%d %H:%M UTC")
 
                     message = (
